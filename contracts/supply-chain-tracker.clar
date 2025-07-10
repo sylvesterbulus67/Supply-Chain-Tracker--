@@ -5,6 +5,8 @@
 (define-constant err-invalid-status (err u103))
 (define-constant err-already-exists (err u104))
 (define-constant err-invalid-participant (err u105))
+(define-constant err-inspection-failed (err u106))
+(define-constant err-inspection-pending (err u107))
 
 (define-data-var next-product-id uint u1)
 (define-data-var next-shipment-id uint u1)
@@ -48,7 +50,21 @@
   }
 )
 
+(define-map quality-inspections
+  { inspection-id: uint }
+  {
+    product-id: uint,
+    inspector: principal,
+    inspection-type: (string-ascii 30),
+    status: (string-ascii 20),
+    score: uint,
+    notes: (string-ascii 200),
+    timestamp: uint
+  }
+)
+
 (define-data-var next-event-id uint u1)
+(define-data-var next-inspection-id uint u1)
 
 (define-read-only (get-product (product-id uint))
   (map-get? products { product-id: product-id })
@@ -66,12 +82,20 @@
   (map-get? product-history { product-id: product-id, event-id: event-id })
 )
 
+(define-read-only (get-inspection (inspection-id uint))
+  (map-get? quality-inspections { inspection-id: inspection-id })
+)
+
 (define-read-only (get-next-product-id)
   (var-get next-product-id)
 )
 
 (define-read-only (get-next-shipment-id)
   (var-get next-shipment-id)
+)
+
+(define-read-only (get-next-inspection-id)
+  (var-get next-inspection-id)
 )
 
 (define-public (authorize-participant (participant principal) (role (string-ascii 20)))
@@ -279,6 +303,109 @@
       product: product,
       manufacturer-verified: (is-some (get-participant-role (get manufacturer product)))
     })
+  )
+)
+
+(define-public (create-inspection (product-id uint) (inspection-type (string-ascii 30)) (notes (string-ascii 200)))
+  (let
+    (
+      (inspection-id (var-get next-inspection-id))
+      (product (unwrap! (get-product product-id) err-not-found))
+      (inspector-role (get-participant-role tx-sender))
+    )
+    (asserts! (is-some inspector-role) err-unauthorized)
+    (asserts! (is-eq (get role (unwrap-panic inspector-role)) "inspector") err-unauthorized)
+    
+    (map-set quality-inspections
+      { inspection-id: inspection-id }
+      {
+        product-id: product-id,
+        inspector: tx-sender,
+        inspection-type: inspection-type,
+        status: "pending",
+        score: u0,
+        notes: notes,
+        timestamp: stacks-block-height
+      }
+    )
+    
+    (unwrap-panic (add-product-event product-id "inspection-created" tx-sender "Quality inspection initiated"))
+    (var-set next-inspection-id (+ inspection-id u1))
+    (ok inspection-id)
+  )
+)
+
+(define-public (complete-inspection (inspection-id uint) (passed bool) (score uint))
+  (let
+    (
+      (inspection (unwrap! (get-inspection inspection-id) err-not-found))
+      (inspector-role (get-participant-role tx-sender))
+    )
+    (asserts! (is-some inspector-role) err-unauthorized)
+    (asserts! (is-eq (get role (unwrap-panic inspector-role)) "inspector") err-unauthorized)
+    (asserts! (is-eq (get inspector inspection) tx-sender) err-unauthorized)
+    (asserts! (is-eq (get status inspection) "pending") err-invalid-status)
+    (asserts! (<= score u100) err-invalid-status)
+    
+    (map-set quality-inspections
+      { inspection-id: inspection-id }
+      (merge inspection {
+        status: (if passed "passed" "failed"),
+        score: score
+      })
+    )
+    
+    (unwrap-panic (add-product-event 
+      (get product-id inspection) 
+      (if passed "inspection-passed" "inspection-failed")
+      tx-sender 
+      (if passed "Quality inspection passed" "Quality inspection failed")
+    ))
+    (ok true)
+  )
+)
+
+(define-public (require-inspection-before-shipment (product-id uint))
+  (let
+    (
+      (product (unwrap! (get-product product-id) err-not-found))
+    )
+    (asserts! (is-eq (get current-owner product) tx-sender) err-unauthorized)
+    (asserts! (has-valid-inspection product-id) err-inspection-pending)
+    (ok true)
+  )
+)
+
+(define-read-only (has-valid-inspection (product-id uint))
+  (let
+    (
+      (inspection-exists (get-latest-inspection product-id))
+    )
+    (match inspection-exists
+      inspection (is-eq (get status inspection) "passed")
+      false
+    )
+  )
+)
+
+(define-read-only (get-latest-inspection (product-id uint))
+  (let
+    (
+      (inspection-id (- (var-get next-inspection-id) u1))
+    )
+    (get-inspection-for-product product-id inspection-id)
+  )
+)
+
+(define-read-only (get-inspection-for-product (product-id uint) (inspection-id uint))
+  (let
+    (
+      (inspection (get-inspection inspection-id))
+    )
+    (match inspection
+      insp (if (is-eq (get product-id insp) product-id) (some insp) none)
+      none
+    )
   )
 )
 
