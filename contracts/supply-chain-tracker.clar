@@ -7,6 +7,8 @@
 (define-constant err-invalid-participant (err u105))
 (define-constant err-inspection-failed (err u106))
 (define-constant err-inspection-pending (err u107))
+(define-constant err-recall-active (err u108))
+(define-constant err-recall-not-found (err u109))
 
 (define-data-var next-product-id uint u1)
 (define-data-var next-shipment-id uint u1)
@@ -63,8 +65,31 @@
   }
 )
 
+(define-map product-recalls
+  { recall-id: uint }
+  {
+    product-id: uint,
+    initiator: principal,
+    reason: (string-ascii 100),
+    severity: (string-ascii 20),
+    status: (string-ascii 20),
+    created-at: uint,
+    resolved-at: (optional uint)
+  }
+)
+
+(define-map recall-responses
+  { recall-id: uint, participant: principal }
+  {
+    response-type: (string-ascii 20),
+    timestamp: uint,
+    notes: (string-ascii 100)
+  }
+)
+
 (define-data-var next-event-id uint u1)
 (define-data-var next-inspection-id uint u1)
+(define-data-var next-recall-id uint u1)
 
 (define-read-only (get-product (product-id uint))
   (map-get? products { product-id: product-id })
@@ -96,6 +121,18 @@
 
 (define-read-only (get-next-inspection-id)
   (var-get next-inspection-id)
+)
+
+(define-read-only (get-recall (recall-id uint))
+  (map-get? product-recalls { recall-id: recall-id })
+)
+
+(define-read-only (get-recall-response (recall-id uint) (participant principal))
+  (map-get? recall-responses { recall-id: recall-id, participant: participant })
+)
+
+(define-read-only (get-next-recall-id)
+  (var-get next-recall-id)
 )
 
 (define-public (authorize-participant (participant principal) (role (string-ascii 20)))
@@ -404,6 +441,149 @@
     )
     (match inspection
       insp (if (is-eq (get product-id insp) product-id) (some insp) none)
+      none
+    )
+  )
+)
+
+(define-public (initiate-recall (product-id uint) (reason (string-ascii 100)) (severity (string-ascii 20)))
+  (let
+    (
+      (recall-id (var-get next-recall-id))
+      (product (unwrap! (get-product product-id) err-not-found))
+      (initiator-role (get-participant-role tx-sender))
+    )
+    (asserts! (is-some initiator-role) err-unauthorized)
+    (asserts! (or 
+      (is-eq (get role (unwrap-panic initiator-role)) "manufacturer")
+      (is-eq (get role (unwrap-panic initiator-role)) "admin")
+    ) err-unauthorized)
+    (asserts! (or
+      (is-eq (get manufacturer product) tx-sender)
+      (is-eq (get role (unwrap-panic initiator-role)) "admin")
+    ) err-unauthorized)
+    
+    (map-set product-recalls
+      { recall-id: recall-id }
+      {
+        product-id: product-id,
+        initiator: tx-sender,
+        reason: reason,
+        severity: severity,
+        status: "active",
+        created-at: stacks-block-height,
+        resolved-at: none
+      }
+    )
+    
+    (map-set products
+      { product-id: product-id }
+      (merge product { status: "recalled" })
+    )
+    
+    (unwrap-panic (add-product-event product-id "recalled" tx-sender "Product recall initiated"))
+    (var-set next-recall-id (+ recall-id u1))
+    (ok recall-id)
+  )
+)
+
+(define-public (respond-to-recall (recall-id uint) (response-type (string-ascii 20)) (notes (string-ascii 100)))
+  (let
+    (
+      (recall (unwrap! (get-recall recall-id) err-recall-not-found))
+      (participant-role (get-participant-role tx-sender))
+    )
+    (asserts! (is-some participant-role) err-unauthorized)
+    (asserts! (is-eq (get status recall) "active") err-invalid-status)
+    
+    (map-set recall-responses
+      { recall-id: recall-id, participant: tx-sender }
+      {
+        response-type: response-type,
+        timestamp: stacks-block-height,
+        notes: notes
+      }
+    )
+    
+    (unwrap-panic (add-product-event 
+      (get product-id recall) 
+      "recall-response" 
+      tx-sender 
+      "Recall response submitted"
+    ))
+    (ok true)
+  )
+)
+
+(define-public (resolve-recall (recall-id uint))
+  (let
+    (
+      (recall (unwrap! (get-recall recall-id) err-recall-not-found))
+      (product (unwrap! (get-product (get product-id recall)) err-not-found))
+      (initiator-role (get-participant-role tx-sender))
+    )
+    (asserts! (is-some initiator-role) err-unauthorized)
+    (asserts! (or 
+      (is-eq (get role (unwrap-panic initiator-role)) "manufacturer")
+      (is-eq (get role (unwrap-panic initiator-role)) "admin")
+    ) err-unauthorized)
+    (asserts! (or
+      (is-eq (get initiator recall) tx-sender)
+      (is-eq (get role (unwrap-panic initiator-role)) "admin")
+    ) err-unauthorized)
+    (asserts! (is-eq (get status recall) "active") err-invalid-status)
+    
+    (map-set product-recalls
+      { recall-id: recall-id }
+      (merge recall {
+        status: "resolved",
+        resolved-at: (some stacks-block-height)
+      })
+    )
+    
+    (map-set products
+      { product-id: (get product-id recall) }
+      (merge product { status: "recall-resolved" })
+    )
+    
+    (unwrap-panic (add-product-event 
+      (get product-id recall) 
+      "recall-resolved" 
+      tx-sender 
+      "Product recall resolved"
+    ))
+    (ok true)
+  )
+)
+
+(define-read-only (is-product-recalled (product-id uint))
+  (let
+    (
+      (product (unwrap! (get-product product-id) err-not-found))
+    )
+    (ok (is-eq (get status product) "recalled"))
+  )
+)
+
+(define-read-only (get-active-recalls-for-product (product-id uint))
+  (let
+    (
+      (recall-id (- (var-get next-recall-id) u1))
+    )
+    (get-recall-for-product product-id recall-id)
+  )
+)
+
+(define-read-only (get-recall-for-product (product-id uint) (recall-id uint))
+  (let
+    (
+      (recall (get-recall recall-id))
+    )
+    (match recall
+      rec (if (and 
+        (is-eq (get product-id rec) product-id)
+        (is-eq (get status rec) "active")
+      ) (some rec) none)
       none
     )
   )
