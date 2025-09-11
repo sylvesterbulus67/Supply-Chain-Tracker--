@@ -9,6 +9,8 @@
 (define-constant err-inspection-pending (err u107))
 (define-constant err-recall-active (err u108))
 (define-constant err-recall-not-found (err u109))
+(define-constant err-invalid-timeframe (err u110))
+(define-constant err-no-metrics-data (err u111))
 
 (define-data-var next-product-id uint u1)
 (define-data-var next-shipment-id uint u1)
@@ -87,9 +89,37 @@
   }
 )
 
+(define-map participant-metrics
+  { participant: principal }
+  {
+    products-created: uint,
+    shipments-handled: uint,
+    deliveries-completed: uint,
+    average-delivery-time: uint,
+    quality-score: uint,
+    total-inspections: uint,
+    recalls-initiated: uint
+  }
+)
+
+(define-map time-period-metrics
+  { period-start: uint, period-end: uint }
+  {
+    products-created: uint,
+    shipments-completed: uint,
+    average-transit-time: uint,
+    on-time-delivery-rate: uint,
+    quality-pass-rate: uint,
+    total-recalls: uint
+  }
+)
+
 (define-data-var next-event-id uint u1)
 (define-data-var next-inspection-id uint u1)
 (define-data-var next-recall-id uint u1)
+(define-data-var total-products-created uint u0)
+(define-data-var total-shipments-created uint u0)
+(define-data-var total-deliveries-completed uint u0)
 
 (define-read-only (get-product (product-id uint))
   (map-get? products { product-id: product-id })
@@ -135,6 +165,24 @@
   (var-get next-recall-id)
 )
 
+(define-read-only (get-participant-metrics (participant principal))
+  (map-get? participant-metrics { participant: participant })
+)
+
+(define-read-only (get-period-metrics (period-start uint) (period-end uint))
+  (map-get? time-period-metrics { period-start: period-start, period-end: period-end })
+)
+
+(define-read-only (get-supply-chain-overview)
+  (ok {
+    total-products: (var-get total-products-created),
+    total-shipments: (var-get total-shipments-created),
+    total-deliveries: (var-get total-deliveries-completed),
+    next-product-id: (var-get next-product-id),
+    next-shipment-id: (var-get next-shipment-id)
+  })
+)
+
 (define-public (authorize-participant (participant principal) (role (string-ascii 20)))
   (begin
     (asserts! (is-eq tx-sender contract-owner) err-owner-only)
@@ -166,6 +214,8 @@
     )
     
     (unwrap-panic (add-product-event product-id "manufactured" tx-sender "Product created"))
+    (unwrap-panic (update-participant-metrics tx-sender "product-created"))
+    (var-set total-products-created (+ (var-get total-products-created) u1))
     (var-set next-product-id (+ product-id u1))
     (ok product-id)
   )
@@ -205,6 +255,8 @@
     )
     
     (unwrap-panic (add-product-event product-id "shipped" tx-sender "Product shipped"))
+    (unwrap-panic (update-participant-metrics carrier "shipment-handled"))
+    (var-set total-shipments-created (+ (var-get total-shipments-created) u1))
     (var-set next-shipment-id (+ shipment-id u1))
     (ok shipment-id)
   )
@@ -269,6 +321,8 @@
       tx-sender 
       "Product delivered"
     ))
+    (unwrap-panic (update-participant-metrics tx-sender "delivery-completed"))
+    (var-set total-deliveries-completed (+ (var-get total-deliveries-completed) u1))
     (ok true)
   )
 )
@@ -585,6 +639,133 @@
         (is-eq (get status rec) "active")
       ) (some rec) none)
       none
+    )
+  )
+)
+
+(define-private (update-participant-metrics (participant principal) (action (string-ascii 20)))
+  (let
+    (
+      (current-metrics (default-to {
+        products-created: u0,
+        shipments-handled: u0,
+        deliveries-completed: u0,
+        average-delivery-time: u0,
+        quality-score: u0,
+        total-inspections: u0,
+        recalls-initiated: u0
+      } (get-participant-metrics participant)))
+    )
+    (map-set participant-metrics
+      { participant: participant }
+      (if (is-eq action "product-created")
+        (merge current-metrics { products-created: (+ (get products-created current-metrics) u1) })
+        (if (is-eq action "shipment-handled")
+          (merge current-metrics { shipments-handled: (+ (get shipments-handled current-metrics) u1) })
+          (if (is-eq action "delivery-completed")
+            (merge current-metrics { deliveries-completed: (+ (get deliveries-completed current-metrics) u1) })
+            current-metrics
+          )
+        )
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (calculate-period-metrics (period-start uint) (period-end uint))
+  (let
+    (
+      (products-in-period (count-products-in-period period-start period-end))
+      (shipments-in-period (count-shipments-in-period period-start period-end))
+    )
+    (asserts! (< period-start period-end) err-invalid-timeframe)
+    
+    (map-set time-period-metrics
+      { period-start: period-start, period-end: period-end }
+      {
+        products-created: products-in-period,
+        shipments-completed: shipments-in-period,
+        average-transit-time: u0,
+        on-time-delivery-rate: u0,
+        quality-pass-rate: u0,
+        total-recalls: u0
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (count-products-in-period (start-time uint) (end-time uint))
+  (let
+    (
+      (current-id (var-get next-product-id))
+      (result (fold count-products-helper (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) { count: u0, start: start-time, end: end-time }))
+    )
+    (get count result)
+  )
+)
+
+(define-read-only (count-shipments-in-period (start-time uint) (end-time uint))
+  (let
+    (
+      (current-id (var-get next-shipment-id))
+      (result (fold count-shipments-helper (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10) { count: u0, start: start-time, end: end-time }))
+    )
+    (get count result)
+  )
+)
+
+(define-read-only (count-products-helper (id uint) (acc { count: uint, start: uint, end: uint }))
+  (let
+    (
+      (product (get-product id))
+    )
+    (match product
+      prod (if (and 
+        (>= (get created-at prod) (get start acc))
+        (<= (get created-at prod) (get end acc))
+      ) 
+        (merge acc { count: (+ (get count acc) u1) })
+        acc
+      )
+      acc
+    )
+  )
+)
+
+(define-read-only (count-shipments-helper (id uint) (acc { count: uint, start: uint, end: uint }))
+  (let
+    (
+      (shipment (get-shipment id))
+    )
+    (match shipment
+      ship (if (and 
+        (>= (get created-at ship) (get start acc))
+        (<= (get created-at ship) (get end acc))
+      )
+        (merge acc { count: (+ (get count acc) u1) })
+        acc
+      )
+      acc
+    )
+  )
+)
+
+(define-read-only (calculate-delivery-performance (participant principal))
+  (let
+    (
+      (metrics (get-participant-metrics participant))
+    )
+    (match metrics
+      participant-data {
+        efficiency: (if (> (get shipments-handled participant-data) u0)
+          (/ (* (get deliveries-completed participant-data) u100) (get shipments-handled participant-data))
+          u0
+        ),
+        total-operations: (+ (get products-created participant-data) (get shipments-handled participant-data))
+      }
+      { efficiency: u0, total-operations: u0 }
     )
   )
 )
