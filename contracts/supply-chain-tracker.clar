@@ -11,6 +11,9 @@
 (define-constant err-recall-not-found (err u109))
 (define-constant err-invalid-timeframe (err u110))
 (define-constant err-no-metrics-data (err u111))
+(define-constant err-condition-violation (err u112))
+(define-constant err-invalid-reading (err u113))
+(define-constant err-no-threshold-set (err u114))
 
 (define-data-var next-product-id uint u1)
 (define-data-var next-shipment-id uint u1)
@@ -114,12 +117,49 @@
   }
 )
 
+(define-map condition-thresholds
+  { shipment-id: uint }
+  {
+    min-temperature: uint,
+    max-temperature: uint,
+    min-humidity: uint,
+    max-humidity: uint,
+    max-pressure: uint,
+    monitor-enabled: bool
+  }
+)
+
+(define-map condition-readings
+  { reading-id: uint }
+  {
+    shipment-id: uint,
+    temperature: uint,
+    humidity: uint,
+    pressure: uint,
+    recorded-by: principal,
+    timestamp: uint,
+    location: (string-ascii 50),
+    within-threshold: bool
+  }
+)
+
+(define-map shipment-condition-status
+  { shipment-id: uint }
+  {
+    total-readings: uint,
+    violations-count: uint,
+    last-reading-id: uint,
+    compliance-status: (string-ascii 20)
+  }
+)
+
 (define-data-var next-event-id uint u1)
 (define-data-var next-inspection-id uint u1)
 (define-data-var next-recall-id uint u1)
 (define-data-var total-products-created uint u0)
 (define-data-var total-shipments-created uint u0)
 (define-data-var total-deliveries-completed uint u0)
+(define-data-var next-condition-reading-id uint u1)
 
 (define-read-only (get-product (product-id uint))
   (map-get? products { product-id: product-id })
@@ -181,6 +221,18 @@
     next-product-id: (var-get next-product-id),
     next-shipment-id: (var-get next-shipment-id)
   })
+)
+
+(define-read-only (get-condition-threshold (shipment-id uint))
+  (map-get? condition-thresholds { shipment-id: shipment-id })
+)
+
+(define-read-only (get-condition-reading (reading-id uint))
+  (map-get? condition-readings { reading-id: reading-id })
+)
+
+(define-read-only (get-shipment-condition-status (shipment-id uint))
+  (map-get? shipment-condition-status { shipment-id: shipment-id })
 )
 
 (define-public (authorize-participant (participant principal) (role (string-ascii 20)))
@@ -767,6 +819,161 @@
       }
       { efficiency: u0, total-operations: u0 }
     )
+  )
+)
+
+(define-public (set-condition-thresholds (shipment-id uint) (min-temp uint) (max-temp uint) (min-hum uint) (max-hum uint) (max-press uint))
+  (let
+    (
+      (shipment (unwrap! (get-shipment shipment-id) err-not-found))
+      (sender-role (get-participant-role tx-sender))
+    )
+    (asserts! (is-some sender-role) err-unauthorized)
+    (asserts! (or
+      (is-eq (get from shipment) tx-sender)
+      (is-eq (get carrier shipment) tx-sender)
+      (is-eq (get role (unwrap-panic sender-role)) "admin")
+    ) err-unauthorized)
+    
+    (map-set condition-thresholds
+      { shipment-id: shipment-id }
+      {
+        min-temperature: min-temp,
+        max-temperature: max-temp,
+        min-humidity: min-hum,
+        max-humidity: max-hum,
+        max-pressure: max-press,
+        monitor-enabled: true
+      }
+    )
+    
+    (map-set shipment-condition-status
+      { shipment-id: shipment-id }
+      {
+        total-readings: u0,
+        violations-count: u0,
+        last-reading-id: u0,
+        compliance-status: "monitoring"
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (record-condition-reading (shipment-id uint) (temperature uint) (humidity uint) (pressure uint) (location (string-ascii 50)))
+  (let
+    (
+      (reading-id (var-get next-condition-reading-id))
+      (shipment (unwrap! (get-shipment shipment-id) err-not-found))
+      (thresholds (unwrap! (get-condition-threshold shipment-id) err-no-threshold-set))
+      (carrier-role (get-participant-role tx-sender))
+      (within-limits (check-thresholds temperature humidity pressure thresholds))
+      (current-status (default-to {
+        total-readings: u0,
+        violations-count: u0,
+        last-reading-id: u0,
+        compliance-status: "monitoring"
+      } (get-shipment-condition-status shipment-id)))
+    )
+    (asserts! (is-some carrier-role) err-unauthorized)
+    (asserts! (is-eq (get carrier shipment) tx-sender) err-unauthorized)
+    (asserts! (get monitor-enabled thresholds) err-invalid-status)
+    
+    (map-set condition-readings
+      { reading-id: reading-id }
+      {
+        shipment-id: shipment-id,
+        temperature: temperature,
+        humidity: humidity,
+        pressure: pressure,
+        recorded-by: tx-sender,
+        timestamp: stacks-block-height,
+        location: location,
+        within-threshold: within-limits
+      }
+    )
+    
+    (map-set shipment-condition-status
+      { shipment-id: shipment-id }
+      {
+        total-readings: (+ (get total-readings current-status) u1),
+        violations-count: (if within-limits 
+          (get violations-count current-status)
+          (+ (get violations-count current-status) u1)
+        ),
+        last-reading-id: reading-id,
+        compliance-status: (if within-limits "compliant" "violation-detected")
+      }
+    )
+    
+    (var-set next-condition-reading-id (+ reading-id u1))
+    (ok reading-id)
+  )
+)
+
+(define-public (verify-shipment-conditions (shipment-id uint))
+  (let
+    (
+      (shipment (unwrap! (get-shipment shipment-id) err-not-found))
+      (status (unwrap! (get-shipment-condition-status shipment-id) err-not-found))
+    )
+    (ok {
+      total-readings: (get total-readings status),
+      violations: (get violations-count status),
+      compliance-rate: (if (> (get total-readings status) u0)
+        (/ (* (- (get total-readings status) (get violations-count status)) u100) (get total-readings status))
+        u100
+      ),
+      status: (get compliance-status status)
+    })
+  )
+)
+
+(define-read-only (check-thresholds (temp uint) (hum uint) (press uint) (thresholds { min-temperature: uint, max-temperature: uint, min-humidity: uint, max-humidity: uint, max-pressure: uint, monitor-enabled: bool }))
+  (and
+    (>= temp (get min-temperature thresholds))
+    (<= temp (get max-temperature thresholds))
+    (>= hum (get min-humidity thresholds))
+    (<= hum (get max-humidity thresholds))
+    (<= press (get max-pressure thresholds))
+  )
+)
+
+(define-read-only (get-shipment-condition-history (shipment-id uint))
+  (let
+    (
+      (status (get-shipment-condition-status shipment-id))
+    )
+    (match status
+      data {
+        total-readings: (get total-readings data),
+        violations: (get violations-count data),
+        last-reading: (get last-reading-id data),
+        compliance: (get compliance-status data)
+      }
+      { total-readings: u0, violations: u0, last-reading: u0, compliance: "no-data" }
+    )
+  )
+)
+
+(define-public (disable-condition-monitoring (shipment-id uint))
+  (let
+    (
+      (shipment (unwrap! (get-shipment shipment-id) err-not-found))
+      (thresholds (unwrap! (get-condition-threshold shipment-id) err-not-found))
+      (sender-role (get-participant-role tx-sender))
+    )
+    (asserts! (is-some sender-role) err-unauthorized)
+    (asserts! (or
+      (is-eq (get from shipment) tx-sender)
+      (is-eq (get role (unwrap-panic sender-role)) "admin")
+    ) err-unauthorized)
+    
+    (map-set condition-thresholds
+      { shipment-id: shipment-id }
+      (merge thresholds { monitor-enabled: false })
+    )
+    (ok true)
   )
 )
 
