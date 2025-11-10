@@ -42,6 +42,15 @@
   }
 )
 
+(define-map product-hashes
+  { product-id: uint }
+  {
+    hash: (buff 32),
+    updated-at: uint,
+    updated-by: principal
+  }
+)
+
 (define-map authorized-participants
   { participant: principal }
   { role: (string-ascii 20) }
@@ -169,6 +178,10 @@
   (map-get? shipments { shipment-id: shipment-id })
 )
 
+(define-read-only (get-product-hash (product-id uint))
+  (map-get? product-hashes { product-id: product-id })
+)
+
 (define-read-only (get-participant-role (participant principal))
   (map-get? authorized-participants { participant: participant })
 )
@@ -233,6 +246,42 @@
 
 (define-read-only (get-shipment-condition-status (shipment-id uint))
   (map-get? shipment-condition-status { shipment-id: shipment-id })
+)
+
+(define-public (set-product-hash (product-id uint) (hash (buff 32)))
+  (let
+    (
+      (product (unwrap! (get-product product-id) err-not-found))
+      (sender-role (get-participant-role tx-sender))
+    )
+    (asserts! (is-some sender-role) err-unauthorized)
+    (asserts! (or
+      (is-eq (get manufacturer product) tx-sender)
+      (is-eq (get role (unwrap-panic sender-role)) "admin")
+    ) err-unauthorized)
+    (map-set product-hashes
+      { product-id: product-id }
+      {
+        hash: hash,
+        updated-at: stacks-block-height,
+        updated-by: tx-sender
+      }
+    )
+    (unwrap-panic (add-product-event product-id "hash-updated" tx-sender "Metadata hash updated"))
+    (ok true)
+  )
+)
+
+(define-read-only (verify-product-hash (product-id uint) (hash (buff 32)))
+  (let
+    (
+      (stored (get-product-hash product-id))
+    )
+    (match stored
+      data (is-eq (get hash data) hash)
+      false
+    )
+  )
 )
 
 (define-public (authorize-participant (participant principal) (role (string-ascii 20)))
